@@ -3,8 +3,6 @@ package management
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,6 +52,7 @@ type callbackForwarder struct {
 	provider string
 	server   *http.Server
 	done     chan struct{}
+	refs     int
 }
 
 var (
@@ -133,17 +132,19 @@ func startCallbackForwarder(port int, provider, targetBase string) (*callbackFor
 	callbackForwardersMu.Lock()
 	prev := callbackForwarders[port]
 	if prev != nil {
-		delete(callbackForwarders, port)
-	}
-	callbackForwardersMu.Unlock()
-
-	if prev != nil {
-		stopForwarderInstance(port, prev)
+		if !strings.EqualFold(prev.provider, provider) {
+			callbackForwardersMu.Unlock()
+			return nil, fmt.Errorf("callback port %d is already used by %s", port, prev.provider)
+		}
+		prev.refs++
+		callbackForwardersMu.Unlock()
+		return prev, nil
 	}
 
 	addr := fmt.Sprintf("0.0.0.0:%d", port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
+		callbackForwardersMu.Unlock()
 		return nil, fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
 
@@ -167,22 +168,22 @@ func startCallbackForwarder(port int, provider, targetBase string) (*callbackFor
 	}
 	done := make(chan struct{})
 
+	forwarder := &callbackForwarder{
+		provider: provider,
+		server:   srv,
+		done:     done,
+		refs:     1,
+	}
+
+	callbackForwarders[port] = forwarder
+	callbackForwardersMu.Unlock()
+
 	go func() {
 		if errServe := srv.Serve(ln); errServe != nil && !errors.Is(errServe, http.ErrServerClosed) {
 			log.WithError(errServe).Warnf("callback forwarder for %s stopped unexpectedly", provider)
 		}
 		close(done)
 	}()
-
-	forwarder := &callbackForwarder{
-		provider: provider,
-		server:   srv,
-		done:     done,
-	}
-
-	callbackForwardersMu.Lock()
-	callbackForwarders[port] = forwarder
-	callbackForwardersMu.Unlock()
 
 	log.Infof("callback forwarder for %s listening on %s", provider, addr)
 
@@ -195,6 +196,11 @@ func stopCallbackForwarderInstance(port int, forwarder *callbackForwarder) {
 	}
 	callbackForwardersMu.Lock()
 	if current := callbackForwarders[port]; current == forwarder {
+		forwarder.refs--
+		if forwarder.refs > 0 {
+			callbackForwardersMu.Unlock()
+			return
+		}
 		delete(callbackForwarders, port)
 	}
 	callbackForwardersMu.Unlock()
@@ -1770,7 +1776,6 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		}
 		fmt.Println("You can now use Claude services through this CLI")
 		CompleteOAuthSession(state)
-		CompleteOAuthSessionsByProvider("anthropic")
 	}()
 
 	c.JSON(200, gin.H{"status": "ok", "url": authURL, "state": state})
@@ -2028,7 +2033,6 @@ func (h *Handler) RequestGeminiCLIToken(c *gin.Context) {
 		}
 
 		CompleteOAuthSession(state)
-		CompleteOAuthSessionsByProvider("gemini")
 		fmt.Printf("You can now use Gemini CLI services through this CLI; token saved to %s\n", savedPath)
 	}()
 
@@ -2068,7 +2072,15 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 		return
 	}
 
-	RegisterOAuthSession(state, "codex")
+	RegisterOAuthSessionContext(oauthSession{
+		Provider:      "codex",
+		State:         state,
+		CodeVerifier:  pkceCodes.CodeVerifier,
+		CodeChallenge: pkceCodes.CodeChallenge,
+		RedirectURI:   codex.RedirectURI,
+		ClientID:      codex.ClientID,
+		RequestID:     strings.TrimSpace(c.GetHeader("X-Request-ID")),
+	})
 
 	isWebUI := isWebUIRequest(c)
 	var forwarder *callbackForwarder
@@ -2098,6 +2110,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 		var code string
 		for {
 			if !IsOAuthSessionPending(state, "codex") {
+				_ = os.Remove(waitFile)
 				return
 			}
 			if time.Now().After(deadline) {
@@ -2128,6 +2141,10 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 			time.Sleep(500 * time.Millisecond)
 		}
 
+		if _, errBegin := BeginOAuthSession(state, "codex"); errBegin != nil {
+			return
+		}
+
 		log.Debug("Authorization code received, exchanging for tokens...")
 		// Exchange code for tokens using internal auth service
 		bundle, errExchange := openaiAuth.ExchangeCodeForTokens(ctx, code, pkceCodes)
@@ -2138,32 +2155,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 			return
 		}
 
-		// Extract additional info for filename generation
-		claims, _ := codex.ParseJWTToken(bundle.TokenData.IDToken)
-		planType := ""
-		hashAccountID := ""
-		if claims != nil {
-			planType = strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType)
-			if accountID := claims.GetAccountID(); accountID != "" {
-				digest := sha256.Sum256([]byte(accountID))
-				hashAccountID = hex.EncodeToString(digest[:])[:8]
-			}
-		}
-
-		// Create token storage and persist
-		tokenStorage := openaiAuth.CreateTokenStorage(bundle)
-		fileName := codex.CredentialFileName(tokenStorage.Email, planType, hashAccountID, true)
-		record := &coreauth.Auth{
-			ID:       fileName,
-			Provider: "codex",
-			FileName: fileName,
-			Storage:  tokenStorage,
-			Metadata: map[string]any{
-				"email":      tokenStorage.Email,
-				"account_id": tokenStorage.AccountID,
-			},
-		}
-		savedPath, errSave := h.saveTokenRecord(ctx, record)
+		savedPath, errSave := h.saveTokenRecord(ctx, buildCodexTokenRecord(openaiAuth, bundle))
 		if errSave != nil {
 			SetOAuthSessionError(state, "Failed to save authentication tokens")
 			log.Errorf("Failed to save authentication tokens: %v", errSave)
@@ -2175,7 +2167,6 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 		}
 		fmt.Println("You can now use Codex services through this CLI")
 		CompleteOAuthSession(state)
-		CompleteOAuthSessionsByProvider("codex")
 	}()
 
 	c.JSON(200, gin.H{"status": "ok", "url": authURL, "state": state})
@@ -2335,7 +2326,6 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 
 		CompleteOAuthSession(state)
-		CompleteOAuthSessionsByProvider("antigravity")
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		if projectID != "" {
 			fmt.Printf("Using GCP project: %s\n", util.HideAPIKey(projectID))
@@ -2517,7 +2507,6 @@ func (h *Handler) RequestXAIToken(c *gin.Context) {
 		}
 
 		CompleteOAuthSession(state)
-		CompleteOAuthSessionsByProvider("xai")
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		fmt.Println("You can now use xAI services through this CLI")
 	}()
@@ -2596,7 +2585,6 @@ func (h *Handler) RequestKimiToken(c *gin.Context) {
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		fmt.Println("You can now use Kimi services through this CLI")
 		CompleteOAuthSession(state)
-		CompleteOAuthSessionsByProvider("kimi")
 	}()
 
 	c.JSON(200, gin.H{"status": "ok", "url": authURL, "state": state})

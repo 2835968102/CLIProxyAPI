@@ -88,6 +88,12 @@ Local-first usage and quota dashboard for CLIProxyAPI. It collects per-request t
 
 Full CLIProxyAPI management center with request-level monitoring and cost estimates. CPA-Manager tracks collected requests by account, model, channel, latency, status, and token usage; estimates cost with editable model prices and one-click LiteLLM price sync; persists events in SQLite; and provides Codex account-pool operations with batch inspection, quota detection, unhealthy account discovery, cleanup suggestions, and one-click execution for day-to-day multi-account maintenance.
 
+## OAuth State Store
+
+Management OAuth flows keep a short-lived state context for each generated authorization URL. The default store is an in-process memory store with a 30 minute TTL, so it is safe for single-instance deployments and concurrent requests handled by that instance.
+
+For multiple CPA processes, workers, containers, or load-balanced instances, OAuth state must be shared across instances before enabling management OAuth flows. Use sticky sessions that route `/v0/management/*-auth-url` and `/v0/management/oauth-callback` for the same flow to the same instance, or replace the `oauthStateStore` implementation with a shared backend such as Redis using atomic get-and-delete semantics for callback consumption.
+
 ## Amp CLI Support
 
 CLIProxyAPI includes integrated support for [Amp CLI](https://ampcode.com) and Amp IDE extensions, enabling you to use your Google/ChatGPT/Claude OAuth subscriptions with Amp's coding tools:

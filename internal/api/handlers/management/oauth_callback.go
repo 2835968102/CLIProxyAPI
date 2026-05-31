@@ -1,6 +1,7 @@
 package management
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -16,6 +17,13 @@ type oauthCallbackRequest struct {
 	Code        string `json:"code"`
 	State       string `json:"state"`
 	Error       string `json:"error"`
+}
+
+func unknownOrExpiredStateResponse(c *gin.Context) {
+	c.JSON(http.StatusBadRequest, gin.H{
+		"error":   "unknown_or_expired_state",
+		"message": "unknown or expired state",
+	})
 }
 
 func (h *Handler) PostOAuthCallback(c *gin.Context) {
@@ -74,17 +82,49 @@ func (h *Handler) PostOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	sessionProvider, sessionStatus, ok := GetOAuthSession(state)
+	session, ok := GetOAuthSessionContext(state)
 	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"status": "error", "error": "unknown or expired state"})
+		unknownOrExpiredStateResponse(c)
 		return
 	}
-	if sessionStatus != "" {
-		c.JSON(http.StatusConflict, gin.H{"status": "error", "error": sessionStatus})
+	if session.Status != "" {
+		c.JSON(http.StatusConflict, gin.H{"status": "error", "error": session.Status})
 		return
 	}
-	if !strings.EqualFold(sessionProvider, canonicalProvider) {
+	if !strings.EqualFold(session.Provider, canonicalProvider) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "provider does not match state"})
+		return
+	}
+
+	if canonicalProvider == "codex" && strings.TrimSpace(session.CodeVerifier) != "" {
+		var errBegin error
+		session, errBegin = BeginOAuthSession(state, canonicalProvider)
+		if errBegin != nil {
+			switch {
+			case errors.Is(errBegin, errOAuthSessionUnknownOrExpired):
+				unknownOrExpiredStateResponse(c)
+			case errors.Is(errBegin, errOAuthSessionNotPending):
+				c.JSON(http.StatusConflict, gin.H{"status": "error", "error": "oauth flow is not pending"})
+			case errors.Is(errBegin, errOAuthSessionProviderMismatch):
+				c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "provider does not match state"})
+			default:
+				c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "invalid oauth state"})
+			}
+			return
+		}
+		if errMsg != "" {
+			SetOAuthSessionError(state, errMsg)
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": errMsg})
+			return
+		}
+		ctx := PopulateAuthContext(context.Background(), c)
+		if _, errExchange := codexOAuthCallbackExchange(ctx, h, session, code); errExchange != nil {
+			SetOAuthSessionError(state, "Failed to exchange authorization code for tokens")
+			c.JSON(http.StatusBadGateway, gin.H{"status": "error", "error": "failed to exchange authorization code for tokens"})
+			return
+		}
+		CompleteOAuthSession(state)
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 		return
 	}
 

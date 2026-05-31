@@ -12,27 +12,48 @@ import (
 )
 
 const (
-	oauthSessionTTL     = 10 * time.Minute
+	oauthSessionTTL     = 30 * time.Minute
 	maxOAuthStateLength = 128
 )
 
 var (
-	errInvalidOAuthState      = errors.New("invalid oauth state")
-	errUnsupportedOAuthFlow   = errors.New("unsupported oauth provider")
-	errOAuthSessionNotPending = errors.New("oauth session is not pending")
+	errInvalidOAuthState            = errors.New("invalid oauth state")
+	errUnsupportedOAuthFlow         = errors.New("unsupported oauth provider")
+	errOAuthSessionNotPending       = errors.New("oauth session is not pending")
+	errOAuthSessionUnknownOrExpired = errors.New("unknown or expired oauth state")
+	errOAuthSessionProviderMismatch = errors.New("oauth provider does not match state")
 )
 
 type oauthSession struct {
-	Provider  string
-	Status    string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	Provider      string
+	State         string
+	Status        string
+	CodeVerifier  string
+	CodeChallenge string
+	RedirectURI   string
+	RequestID     string
+	ClientID      string
+	AccountHint   string
+	CreatedAt     time.Time
+	ExpiresAt     time.Time
+	Processing    bool
 }
 
 type oauthSessionStore struct {
 	mu       sync.RWMutex
 	ttl      time.Duration
 	sessions map[string]oauthSession
+}
+
+type oauthStateStore interface {
+	Register(oauthSession)
+	SetError(string, string)
+	Complete(string)
+	CompleteProvider(string) int
+	Get(string) (oauthSession, bool)
+	Begin(string, string) (oauthSession, error)
+	IsPending(string, string) bool
+	PurgeExpired()
 }
 
 func newOAuthSessionStore(ttl time.Duration) *oauthSessionStore {
@@ -53,24 +74,35 @@ func (s *oauthSessionStore) purgeExpiredLocked(now time.Time) {
 	}
 }
 
-func (s *oauthSessionStore) Register(state, provider string) {
-	state = strings.TrimSpace(state)
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if state == "" || provider == "" {
-		return
-	}
+func (s *oauthSessionStore) PurgeExpired() {
 	now := time.Now()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.purgeExpiredLocked(now)
-	s.sessions[state] = oauthSession{
-		Provider:  provider,
-		Status:    "",
-		CreatedAt: now,
-		ExpiresAt: now.Add(s.ttl),
+}
+
+func (s *oauthSessionStore) Register(session oauthSession) {
+	session.State = strings.TrimSpace(session.State)
+	session.Provider = strings.ToLower(strings.TrimSpace(session.Provider))
+	if session.State == "" || session.Provider == "" {
+		return
 	}
+	now := time.Now()
+	if session.CreatedAt.IsZero() {
+		session.CreatedAt = now
+	}
+	if session.ExpiresAt.IsZero() {
+		session.ExpiresAt = session.CreatedAt.Add(s.ttl)
+	}
+	session.Status = strings.TrimSpace(session.Status)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.purgeExpiredLocked(now)
+	s.sessions[session.State] = session
 }
 
 func (s *oauthSessionStore) SetError(state, message string) {
@@ -93,6 +125,7 @@ func (s *oauthSessionStore) SetError(state, message string) {
 		return
 	}
 	session.Status = message
+	session.Processing = false
 	session.ExpiresAt = now.Add(s.ttl)
 	s.sessions[state] = session
 }
@@ -144,6 +177,30 @@ func (s *oauthSessionStore) Get(state string) (oauthSession, bool) {
 	return session, ok
 }
 
+func (s *oauthSessionStore) Begin(state, provider string) (oauthSession, error) {
+	state = strings.TrimSpace(state)
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.purgeExpiredLocked(now)
+	session, ok := s.sessions[state]
+	if !ok {
+		return oauthSession{}, errOAuthSessionUnknownOrExpired
+	}
+	if provider != "" && !strings.EqualFold(session.Provider, provider) {
+		return oauthSession{}, errOAuthSessionProviderMismatch
+	}
+	if session.Status != "" || session.Processing {
+		return oauthSession{}, errOAuthSessionNotPending
+	}
+	session.Processing = true
+	s.sessions[state] = session
+	return session, nil
+}
+
 func (s *oauthSessionStore) IsPending(state, provider string) bool {
 	state = strings.TrimSpace(state)
 	provider = strings.ToLower(strings.TrimSpace(provider))
@@ -157,7 +214,7 @@ func (s *oauthSessionStore) IsPending(state, provider string) bool {
 	if !ok {
 		return false
 	}
-	if session.Status != "" {
+	if session.Status != "" || session.Processing {
 		return false
 	}
 	if provider == "" {
@@ -166,9 +223,31 @@ func (s *oauthSessionStore) IsPending(state, provider string) bool {
 	return strings.EqualFold(session.Provider, provider)
 }
 
-var oauthSessions = newOAuthSessionStore(oauthSessionTTL)
+var (
+	oauthSessions           oauthStateStore = newOAuthSessionStore(oauthSessionTTL)
+	oauthSessionCleanupOnce sync.Once
+)
 
-func RegisterOAuthSession(state, provider string) { oauthSessions.Register(state, provider) }
+func startOAuthSessionCleanup() {
+	oauthSessionCleanupOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
+			for range ticker.C {
+				oauthSessions.PurgeExpired()
+			}
+		}()
+	})
+}
+
+func RegisterOAuthSession(state, provider string) {
+	RegisterOAuthSessionContext(oauthSession{
+		State:    state,
+		Provider: provider,
+	})
+}
+
+func RegisterOAuthSessionContext(session oauthSession) { oauthSessions.Register(session) }
 
 func SetOAuthSessionError(state, message string) { oauthSessions.SetError(state, message) }
 
@@ -184,6 +263,14 @@ func GetOAuthSession(state string) (provider string, status string, ok bool) {
 		return "", "", false
 	}
 	return session.Provider, session.Status, true
+}
+
+func GetOAuthSessionContext(state string) (oauthSession, bool) {
+	return oauthSessions.Get(state)
+}
+
+func BeginOAuthSession(state, provider string) (oauthSession, error) {
+	return oauthSessions.Begin(state, provider)
 }
 
 func IsOAuthSessionPending(state, provider string) bool {

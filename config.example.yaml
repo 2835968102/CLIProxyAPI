@@ -32,6 +32,11 @@ remote-management:
   # GitHub repository for the management control panel. Accepts a repository URL or releases API URL.
   panel-github-repository: "https://github.com/router-for-me/Cli-Proxy-API-Management-Center"
 
+# Management OAuth state is stored in process memory by default with a 30 minute TTL.
+# This is safe for one CPA instance. Multi-instance or multi-worker deployments must
+# use sticky routing for each OAuth flow or replace the OAuth state store with a shared
+# backend such as Redis so callbacks can find the state created by another instance.
+
 # Authentication directory (supports ~ for home directory)
 auth-dir: "~/.cli-proxy-api"
 
