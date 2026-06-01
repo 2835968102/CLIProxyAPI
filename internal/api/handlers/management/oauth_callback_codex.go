@@ -53,14 +53,21 @@ func buildCodexTokenRecord(authSvc *codex.CodexAuth, bundle *codex.CodexAuthBund
 
 	tokenStorage := authSvc.CreateTokenStorage(bundle)
 	fileName := codex.CredentialFileName(tokenStorage.Email, planType, hashAccountID, true)
+	metadata := map[string]any{
+		"email":      tokenStorage.Email,
+		"account_id": tokenStorage.AccountID,
+	}
+	attributes := map[string]string{}
+	if planType != "" {
+		metadata["plan_type"] = planType
+		attributes["plan_type"] = planType
+	}
 	return &coreauth.Auth{
-		ID:       fileName,
-		Provider: "codex",
-		FileName: fileName,
-		Storage:  tokenStorage,
-		Metadata: map[string]any{
-			"email":      tokenStorage.Email,
-			"account_id": tokenStorage.AccountID,
-		},
+		ID:         fileName,
+		Provider:   "codex",
+		FileName:   fileName,
+		Storage:    tokenStorage,
+		Metadata:   metadata,
+		Attributes: attributes,
 	}
 }

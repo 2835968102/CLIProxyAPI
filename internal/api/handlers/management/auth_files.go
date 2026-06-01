@@ -1,6 +1,7 @@
 package management
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -46,7 +47,13 @@ const (
 	codexCallbackPort     = 1455
 	geminiCLIEndpoint     = "https://cloudcode-pa.googleapis.com"
 	geminiCLIVersion      = "v1internal"
+	authFileGroupFree     = "free"
+	authFileGroupPlus     = "plus"
+	authFileGroupUnknown  = "unknown"
+	codexUsageUserAgent   = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal"
 )
+
+var codexUsageURL = "https://chatgpt.com/backend-api/wham/usage"
 
 type callbackForwarder struct {
 	provider string
@@ -340,6 +347,11 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context) {
 				emailValue := gjson.GetBytes(data, "email").String()
 				fileData["type"] = typeValue
 				fileData["email"] = emailValue
+				planType := authPlanTypeFromData(name, data)
+				if planType != "" {
+					fileData["plan_type"] = planType
+				}
+				fileData["group"] = authFileGroupFromPlanType(planType)
 				if projectID := strings.TrimSpace(gjson.GetBytes(data, "project_id").String()); projectID != "" {
 					fileData["project_id"] = projectID
 				}
@@ -370,6 +382,9 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context) {
 						}
 					}
 				}
+			}
+			if _, ok := fileData["group"]; !ok {
+				fileData["group"] = authFileGroupFromPlanType(authPlanTypeFromFileName(name))
 			}
 
 			files = append(files, fileData)
@@ -456,6 +471,11 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 			log.WithError(err).Warnf("failed to stat auth file %s", path)
 		}
 	}
+	planType := authPlanType(auth)
+	if planType != "" {
+		entry["plan_type"] = planType
+	}
+	entry["group"] = authFileGroupFromPlanType(planType)
 	if claims := extractCodexIDTokenClaims(auth); claims != nil {
 		entry["id_token"] = claims
 	}
@@ -525,6 +545,266 @@ func authWebsocketsValue(auth *coreauth.Auth) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+func authPlanType(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Attributes != nil {
+		for _, key := range []string{"plan_type", "chatgpt_plan_type"} {
+			if planType := normalizeAuthPlanType(auth.Attributes[key]); planType != "" {
+				return planType
+			}
+		}
+	}
+	if planType := authPlanTypeFromMetadata(auth.Metadata); planType != "" {
+		return planType
+	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		if planType := authPlanTypeFromFileName(auth.FileName); planType != "" {
+			return planType
+		}
+		return authPlanTypeFromFileName(auth.ID)
+	}
+	return ""
+}
+
+func authPlanTypeFromMetadata(metadata map[string]any) string {
+	if metadata == nil {
+		return ""
+	}
+	for _, key := range []string{"plan_type", "chatgpt_plan_type", "chatgptPlanType"} {
+		if planType := normalizeAuthPlanType(authMetadataString(metadata[key])); planType != "" {
+			return planType
+		}
+	}
+	return authPlanTypeFromIDToken(authMetadataString(metadata["id_token"]))
+}
+
+func authPlanTypeFromData(name string, data []byte) string {
+	for _, key := range []string{"plan_type", "chatgpt_plan_type", "chatgptPlanType"} {
+		if planType := normalizeAuthPlanType(gjson.GetBytes(data, key).String()); planType != "" {
+			return planType
+		}
+	}
+	if planType := authPlanTypeFromIDToken(gjson.GetBytes(data, "id_token").String()); planType != "" {
+		return planType
+	}
+	provider := strings.TrimSpace(gjson.GetBytes(data, "type").String())
+	if provider == "" {
+		provider = strings.TrimSpace(gjson.GetBytes(data, "provider").String())
+	}
+	if !strings.EqualFold(provider, "codex") {
+		return ""
+	}
+	return authPlanTypeFromFileName(name)
+}
+
+func (h *Handler) authPlanTypeForAuthFile(ctx context.Context, path, name string, data []byte) string {
+	if planType := authPlanTypeFromData(name, data); planType != "" {
+		return planType
+	}
+
+	auth, err := h.buildAuthFromFileData(path, data)
+	if err != nil {
+		log.WithError(err).Debugf("failed to parse auth file %s for plan detection", name)
+		return ""
+	}
+	if planType := authPlanType(auth); planType != "" {
+		return planType
+	}
+	return h.codexUsagePlanType(ctx, auth)
+}
+
+func (h *Handler) codexUsagePlanType(ctx context.Context, auth *coreauth.Auth) string {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	token, err := h.resolveTokenForAuth(ctx, auth)
+	if err != nil {
+		log.WithError(err).Debug("failed to resolve Codex token for plan detection")
+		return ""
+	}
+	if strings.TrimSpace(token) == "" {
+		return ""
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexUsageURL, nil)
+	if err != nil {
+		log.WithError(err).Debug("failed to build Codex usage request")
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", codexUsageUserAgent)
+	if accountID := codexAccountID(auth); accountID != "" {
+		req.Header.Set("Chatgpt-Account-Id", accountID)
+	}
+
+	client := &http.Client{
+		Transport: h.apiCallTransport(auth),
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.WithError(err).Debug("Codex usage request failed for plan detection")
+		return ""
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("response body close error: %v", errClose)
+		}
+	}()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.WithError(err).Debug("failed to read Codex usage response for plan detection")
+		return ""
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		log.Debugf("Codex usage plan detection returned status %d", resp.StatusCode)
+		return ""
+	}
+	return authPlanTypeFromUsageData(body)
+}
+
+func authPlanTypeFromUsageData(data []byte) string {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return ""
+	}
+	if planType := normalizeAuthPlanType(gjson.GetBytes(data, "plan_type").String()); planType != "" {
+		return planType
+	}
+	if planType := normalizeAuthPlanType(gjson.GetBytes(data, "planType").String()); planType != "" {
+		return planType
+	}
+
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return ""
+	}
+	return authPlanTypeFromUsageValue(decoded)
+}
+
+func authPlanTypeFromUsageValue(value any) string {
+	switch typed := value.(type) {
+	case map[string]any:
+		for _, key := range []string{"plan_type", "planType", "chatgpt_plan_type", "chatgptPlanType"} {
+			if planType := normalizeAuthPlanType(authMetadataString(typed[key])); planType != "" {
+				return planType
+			}
+		}
+		for _, nested := range typed {
+			if planType := authPlanTypeFromUsageValue(nested); planType != "" {
+				return planType
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			if planType := authPlanTypeFromUsageValue(item); planType != "" {
+				return planType
+			}
+		}
+	}
+	return ""
+}
+
+func codexAccountID(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	for _, key := range []string{"account_id", "chatgpt_account_id", "chatgptAccountID"} {
+		if auth.Metadata != nil {
+			if accountID := authMetadataString(auth.Metadata[key]); accountID != "" {
+				return accountID
+			}
+		}
+		if auth.Attributes != nil {
+			if accountID := strings.TrimSpace(auth.Attributes[key]); accountID != "" {
+				return accountID
+			}
+		}
+	}
+	if auth.Metadata != nil {
+		if claims, err := codex.ParseJWTToken(authMetadataString(auth.Metadata["id_token"])); err == nil && claims != nil {
+			return strings.TrimSpace(claims.CodexAuthInfo.ChatgptAccountID)
+		}
+	}
+	return ""
+}
+
+func authPlanTypeFromIDToken(idToken string) string {
+	idToken = strings.TrimSpace(idToken)
+	if idToken == "" {
+		return ""
+	}
+	claims, err := codex.ParseJWTToken(idToken)
+	if err != nil || claims == nil {
+		return ""
+	}
+	return normalizeAuthPlanType(claims.CodexAuthInfo.ChatgptPlanType)
+}
+
+func authPlanTypeFromFileName(name string) string {
+	name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(filepath.Base(name))), ".json")
+	if name == "" {
+		return ""
+	}
+	parts := strings.FieldsFunc(name, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
+	if len(parts) == 0 {
+		return ""
+	}
+	switch parts[len(parts)-1] {
+	case authFileGroupFree, authFileGroupPlus:
+		return parts[len(parts)-1]
+	default:
+		return ""
+	}
+}
+
+func authFileGroupFromPlanType(planType string) string {
+	switch normalizeAuthPlanType(planType) {
+	case authFileGroupFree:
+		return authFileGroupFree
+	case authFileGroupPlus:
+		return authFileGroupPlus
+	default:
+		return authFileGroupUnknown
+	}
+}
+
+func normalizeAuthPlanType(planType string) string {
+	planType = strings.ToLower(strings.TrimSpace(planType))
+	if planType == "" {
+		return ""
+	}
+	parts := strings.FieldsFunc(planType, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
+	for _, part := range parts {
+		switch part {
+		case authFileGroupFree, authFileGroupPlus:
+			return part
+		}
+	}
+	return strings.Join(parts, "-")
+}
+
+func authMetadataString(v any) string {
+	switch value := v.(type) {
+	case string:
+		return strings.TrimSpace(value)
+	case fmt.Stringer:
+		return strings.TrimSpace(value.String())
+	default:
+		return ""
+	}
 }
 
 func authProjectID(auth *coreauth.Auth) string {
@@ -634,6 +914,96 @@ func isUnsafeAuthFileName(name string) bool {
 		return true
 	}
 	return false
+}
+
+type authFileExportEntry struct {
+	name string
+	data []byte
+}
+
+func normalizeAuthFileGroup(group string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(group)) {
+	case authFileGroupFree:
+		return authFileGroupFree, true
+	case authFileGroupPlus:
+		return authFileGroupPlus, true
+	default:
+		return "", false
+	}
+}
+
+func (h *Handler) authFilesForGroup(ctx context.Context, group string) ([]authFileExportEntry, error) {
+	if h == nil || h.cfg == nil || strings.TrimSpace(h.cfg.AuthDir) == "" {
+		return nil, fmt.Errorf("auth dir is not configured")
+	}
+	entries, err := os.ReadDir(h.cfg.AuthDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read auth dir: %w", err)
+	}
+	files := make([]authFileExportEntry, 0)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if isUnsafeAuthFileName(name) || !strings.HasSuffix(strings.ToLower(name), ".json") {
+			continue
+		}
+		full := filepath.Join(h.cfg.AuthDir, name)
+		data, errRead := os.ReadFile(full)
+		if errRead != nil {
+			return nil, fmt.Errorf("failed to read auth file %s: %w", name, errRead)
+		}
+		if authFileGroupFromPlanType(h.authPlanTypeForAuthFile(ctx, full, name, data)) != group {
+			continue
+		}
+		files = append(files, authFileExportEntry{name: name, data: data})
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return strings.ToLower(files[i].name) < strings.ToLower(files[j].name)
+	})
+	return files, nil
+}
+
+// ExportAuthFilesByGroup downloads all auth JSON files matching a free/plus group as a zip archive.
+func (h *Handler) ExportAuthFilesByGroup(c *gin.Context) {
+	group, ok := normalizeAuthFileGroup(c.Query("group"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "group must be free or plus"})
+		return
+	}
+	files, err := h.authFilesForGroup(c.Request.Context(), group)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if len(files) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("no %s auth files found", group)})
+		return
+	}
+
+	var buf bytes.Buffer
+	zipWriter := zip.NewWriter(&buf)
+	for _, file := range files {
+		writer, errCreate := zipWriter.Create(file.name)
+		if errCreate != nil {
+			_ = zipWriter.Close()
+			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to create zip entry: %v", errCreate)})
+			return
+		}
+		if _, errWrite := writer.Write(file.data); errWrite != nil {
+			_ = zipWriter.Close()
+			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to write zip entry: %v", errWrite)})
+			return
+		}
+	}
+	if errClose := zipWriter.Close(); errClose != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to finalize zip: %v", errClose)})
+		return
+	}
+
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"auth-files-%s.zip\"", group))
+	c.Data(http.StatusOK, "application/zip", buf.Bytes())
 }
 
 // Download single auth file by name
@@ -1094,6 +1464,9 @@ func (h *Handler) buildAuthFromFileData(path string, data []byte) (*coreauth.Aut
 	attr := map[string]string{
 		"path":   path,
 		"source": path,
+	}
+	if planType := authPlanTypeFromData(filepath.Base(path), data); planType != "" {
+		attr["plan_type"] = planType
 	}
 	auth := &coreauth.Auth{
 		ID:         authID,
